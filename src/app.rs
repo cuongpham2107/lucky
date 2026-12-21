@@ -22,6 +22,8 @@ pub fn configure() -> ApplicationBuilder {
                 .health("/up");
         })
         .with_middleware(|middleware, _| {
+            // Caddy (docker-compose) terminates HTTPS and reaches the app over the private Docker network.
+            middleware.trust_proxies(["172.16.0.0/12", "192.168.0.0/16", "10.0.0.0/8"]);
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests));
             });

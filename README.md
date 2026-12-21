@@ -43,3 +43,38 @@ cargo test && npm run check
 - `public/audio/quay-so.mp3` (không bắt buộc): nhạc khi quay số. Hiện không dùng, app phát tiếng trống tự tạo bằng code.
 
 Muốn đổi nhạc thì thay file cùng tên rồi tải lại trang. Xoá file thì app quay về nhạc và trống tự tạo bằng code.
+
+## Triển khai bằng Docker lên máy chủ có domain
+
+Gồm 2 container: `app` (ứng dụng) và `caddy` (nhận HTTPS cho domain, tự xin và gia hạn chứng chỉ Let's Encrypt).
+Dữ liệu (SQLite: nhân viên, kết quả quay) nằm trong volume `app-storage`, không mất khi build lại.
+
+**Chuẩn bị:** máy chủ Linux đã cài Docker, mở cổng 80 và 443, bản ghi DNS `A` của domain trỏ về IP máy chủ.
+
+```bash
+git clone https://github.com/cuongpham2107/lucky.git && cd lucky
+cp .env.production.example .env.production
+nano .env.production            # sửa DOMAIN và APP_URL thành domain thật (phải khớp nhau)
+
+docker compose build
+# tạo APP_KEY rồi dán vào .env.production
+docker compose run --rm --no-deps --entrypoint asgl-lucky-draw app key:generate --show
+
+docker compose up -d
+docker compose logs -f app      # thấy "Server running" là xong
+```
+
+Mở `https://<domain>`, vào `/admin` để upload danh sách nhân viên. Container tự chạy migration mỗi lần khởi động; bản production không tạo 300 nhân viên mẫu.
+
+**Cập nhật phiên bản mới:** `git pull && docker compose up -d --build`.
+
+**Sao lưu dữ liệu:**
+
+```bash
+docker compose cp app:/app/storage/app/database.sqlite ./backup-$(date +%F).sqlite
+```
+
+**Lưu ý:**
+
+- Ứng dụng không có đăng nhập: ai có địa chỉ đều quay số, reset và sửa danh sách được. Nên chỉ chia sẻ domain cho người điều khiển, hoặc chặn `/admin` bằng mật khẩu ở Caddy (`basic_auth`).
+- Ở chế độ production, ứng dụng chỉ trả lời đúng tên miền trong `APP_URL`; truy cập bằng IP sẽ nhận lỗi 400.
