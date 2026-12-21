@@ -1,9 +1,11 @@
-import { Head, Link, router } from '@inertiajs/react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import Backdrop from '../components/Backdrop';
+import ConfirmModal from '../components/ConfirmModal';
 import Decor from '../components/Decor';
 import Brand from '../components/Brand';
+import PinModal from '../components/PinModal';
 import Toast from '../components/Toast';
 import ProductArt from '../components/ProductArt';
 import SectionArrows from '../components/SectionArrows';
@@ -12,7 +14,7 @@ import { confetti } from '../lib/fx';
 import { ReelMachine } from '../lib/reels';
 import { NameWall } from '../lib/wall';
 import { sound } from '../lib/sound';
-import type { Employee, Prize, Winner } from '../types/models';
+import type { Employee, Prize, SharedProps, Winner } from '../types/models';
 
 interface Props {
     prizes: Prize[];
@@ -28,6 +30,22 @@ interface Reveal {
 }
 
 export default function LuckyDraw({ prizes, winners, employees }: Props) {
+    const page = usePage<SharedProps>();
+    const lockRequired = Boolean(page.props.draw_lock_required);
+    const unlocked = Boolean(page.props.draw_unlocked);
+    const locked = lockRequired && !unlocked;
+
+    const [pinOpen, setPinOpen] = useState(false);
+    const [pinNext, setPinNext] = useState('/');
+    const openPin = useCallback((next = '/') => {
+        setPinNext(next);
+        setPinOpen(true);
+    }, []);
+    const lockDraw = () => {
+        if (spinning) return;
+        router.delete('/draw-locks', { preserveScroll: true });
+    };
+
     const [frozen, setFrozen] = useState<Winner[] | null>(null);
     const shown = frozen ?? winners;
     const remaining = useCallback(
@@ -100,19 +118,48 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
     };
 
     const [notice, setNotice] = useState<{ text: string; at: number } | null>(null);
+    useEffect(() => {
+        if (typeof page.flash?.toast === 'string') {
+            setNotice({ text: page.flash.toast, at: Date.now() });
+        }
+    }, [page.flash]);
+
+    useEffect(() => {
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('unlock') === '1' && locked) {
+            const next = params.get('next') === '/admin' ? '/admin' : '/';
+            openPin(next);
+            history.replaceState(null, '', '/');
+        }
+    }, [locked, openPin]);
+
+    const [resetTarget, setResetTarget] = useState<Prize | null>(null);
+    const [resetting, setResetting] = useState(false);
+
     const resetPrize = () => {
         if (!current || spinning || busy.current) return;
-        if (!confirm(`Reset ${current.title}? Kết quả của giải này sẽ bị xoá để quay lại từ đầu.`)) return;
+        if (locked) {
+            openPin('/');
+            return;
+        }
+        setResetTarget(current);
+    };
+
+    const confirmResetPrize = () => {
+        if (!resetTarget || resetting) return;
+        setResetting(true);
         router.post(
             '/draw-resets',
-            { prize_id: current.id },
+            { prize_id: resetTarget.id },
             {
                 preserveScroll: true,
                 preserveState: true,
                 onSuccess: (page) => {
                     const toast = page.flash?.toast;
                     setNotice({ text: typeof toast === 'string' ? toast : 'Đã reset giải', at: Date.now() });
+                    setResetTarget(null);
                 },
+                onFinish: () => setResetting(false),
             },
         );
     };
@@ -121,6 +168,10 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
     const busy = useRef(false);
     const spin = (prize = current, fromReveal = false) => {
         if (busy.current || spinning || (reveal && !fromReveal) || !prize || remaining(prize) === 0) return;
+        if (locked) {
+            openPin('/');
+            return;
+        }
         sound.unlock();
 
         busy.current = true;
@@ -204,12 +255,40 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
     };
 
     // Keyboard remote for the MC: Space spins, or on the celebration draws the next one, arrows switch prize, F fullscreen...
-    const keys = useRef({ spin, closeReveal, continueDraw, selectPrize, togglePresent });
-    keys.current = { spin, closeReveal, continueDraw, selectPrize, togglePresent };
+    const keys = useRef({
+        spin,
+        closeReveal,
+        continueDraw,
+        selectPrize,
+        togglePresent,
+        pinOpen,
+        setPinOpen,
+        resetOpen: Boolean(resetTarget),
+        closeReset: () => !resetting && setResetTarget(null),
+    });
+    keys.current = {
+        spin,
+        closeReveal,
+        continueDraw,
+        selectPrize,
+        togglePresent,
+        pinOpen,
+        setPinOpen,
+        resetOpen: Boolean(resetTarget),
+        closeReset: () => !resetting && setResetTarget(null),
+    };
     useEffect(() => {
         const onKey = (e: KeyboardEvent) => {
-            if ((e.target as HTMLElement).tagName === 'INPUT' || e.repeat) return;
             const k = keys.current;
+            if (k.pinOpen) {
+                if (e.code === 'Escape') k.setPinOpen(false);
+                return;
+            }
+            if (k.resetOpen) {
+                if (e.code === 'Escape') k.closeReset();
+                return;
+            }
+            if ((e.target as HTMLElement).tagName === 'INPUT' || e.repeat) return;
             if (e.code === 'Space' || e.code === 'Enter') {
                 e.preventDefault();
                 if (document.querySelector('.overlay.show')) k.continueDraw();
@@ -258,6 +337,11 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
         document.body.classList.toggle('present', presenting);
     }, [presenting]);
 
+    useEffect(() => {
+        document.body.classList.toggle('stage-active', Boolean(stage));
+        return () => document.body.classList.remove('stage-active');
+    }, [stage]);
+
     const top = byValue[0];
     const currentWinners = current ? shown.filter((w) => w.prize_id === current.id) : [];
 
@@ -275,7 +359,27 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
                     <a href="#prizes">Giải thưởng</a>
                     <a href="#draw">Quay số</a>
                     <a href="#fame">Vinh danh</a>
-                    <Link href="/admin">Quản trị</Link>
+                    <Link
+                        href="/admin"
+                        onClick={(e) => {
+                            if (locked) {
+                                e.preventDefault();
+                                openPin('/admin');
+                            }
+                        }}
+                    >
+                        Quản trị
+                    </Link>
+                    {lockRequired &&
+                        (locked ? (
+                            <button className="pill" onClick={() => openPin('/')} title="Nhập mã kích hoạt để quay số">
+                                🔒 Kích hoạt
+                            </button>
+                        ) : (
+                            <button className="pill" onClick={lockDraw} title="Khóa quyền quay số">
+                                🔓 Khóa lại
+                            </button>
+                        ))}
                     <button
                         className="icon-btn"
                         title="Bật/tắt nhạc nền"
@@ -447,14 +551,22 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
                         <div className="reels" ref={reelsRef} />
                         <div className="controls">
                             <button className="spin-btn" onClick={() => spin()} disabled={spinning || left === 0}>
-                                {left === 0 ? 'Đã quay xong' : spinning ? 'Đang quay…' : 'Quay số'}
+                                {left === 0
+                                    ? 'Đã quay xong'
+                                    : spinning
+                                      ? 'Đang quay…'
+                                      : locked
+                                        ? '🔒 Kích hoạt để quay'
+                                        : 'Quay số'}
                             </button>
                         </div>
                         <div className={`status ${error || !employees.length ? 'err' : ''}`} aria-live="polite">
                             {error ||
-                                (employees.length
-                                    ? `${eligible.toLocaleString('vi-VN')} người đủ điều kiện, còn ${left} giải`
-                                    : '⚠️ Chưa có danh sách nhân viên — vào trang Quản trị để upload Excel')}
+                                (!employees.length
+                                    ? '⚠️ Chưa có danh sách nhân viên — vào trang Quản trị để upload Excel'
+                                    : locked
+                                      ? `🔒 Nhập mã kích hoạt để quay · ${eligible.toLocaleString('vi-VN')} người đủ điều kiện, còn ${left} giải`
+                                      : `${eligible.toLocaleString('vi-VN')} người đủ điều kiện, còn ${left} giải`)}
                         </div>
                     </div>
 
@@ -539,7 +651,7 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
 
             <div className={`spin-stage ${stage ? 'show' : ''}`}>
                 <div className="ss-beams" />
-                <Decor />
+                {stage && <Decor />}
                 {stage && (
                     <header className="ss-head">
                         <ProductArt prize={stage.prize} />
@@ -565,16 +677,20 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
                 {reveal && (
                     <div className="ov-card">
                         <div className="sub">
-                            {reveal.prize.title} · {reveal.prize.product}
+                            <b>{reveal.prize.title}</b>
+                            <i aria-hidden="true">·</i>
+                            <span>{reveal.prize.product}</span>
                         </div>
                         <div className="congrats gold-text">Chúc mừng!</div>
-                        <ProductArt prize={reveal.prize} />
+                        <div className="ov-media">
+                            <ProductArt prize={reveal.prize} />
+                        </div>
                         <div className={`ov-winners ${reveal.winners.length > 2 ? 'many' : ''}`}>
                             {reveal.winners.map((w, i) => (
                                 <div className="ov-w" key={w.id} style={{ animationDelay: `${0.3 + i * 0.12}s` }}>
                                     <b className="gold-text">{w.employee?.code}</b>
                                     <span>{w.employee?.name}</span>
-                                    <small>{w.employee?.department}</small>
+                                    {w.employee?.department && <small>{w.employee.department}</small>}
                                 </div>
                             ))}
                         </div>
@@ -601,6 +717,16 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
             <canvas id="confetti" ref={confettiRef} />
             <SectionArrows ids={SECTIONS} hidden={spinning || !!reveal} />
 
+            <PinModal open={pinOpen} next={pinNext} onClose={() => setPinOpen(false)} />
+            <ConfirmModal
+                open={Boolean(resetTarget)}
+                title={resetTarget ? `Reset ${resetTarget.title}?` : ''}
+                message="Kết quả của giải này sẽ bị xoá để quay lại từ đầu."
+                confirmLabel="Xoá & quay lại"
+                busy={resetting}
+                onConfirm={confirmResetPrize}
+                onClose={() => !resetting && setResetTarget(null)}
+            />
             <Toast message={notice?.text} stamp={notice?.at} />
         </>
     );

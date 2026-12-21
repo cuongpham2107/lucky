@@ -27,5 +27,7 @@ export interface Winner {
 
 export interface SharedProps {
     name: string;
+    draw_lock_required: boolean;
+    draw_unlocked: boolean;
     [key: string]: unknown;
 }

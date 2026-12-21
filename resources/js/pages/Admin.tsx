@@ -2,6 +2,7 @@ import { Head, Link, router, useForm, usePage } from '@inertiajs/react';
 import { useEffect, useState } from 'react';
 
 import Backdrop from '../components/Backdrop';
+import ConfirmModal from '../components/ConfirmModal';
 import Toast from '../components/Toast';
 import Brand from '../components/Brand';
 import { money } from '../lib/format';
@@ -22,6 +23,7 @@ export default function Admin({ prizes, winners, employees }: Props) {
         if (typeof flash?.toast === 'string') setToast({ text: flash.toast, at: Date.now() });
     }, [flash]);
     const errors = page.props.errors as Record<string, string> | undefined;
+    const lockRequired = Boolean(page.props.draw_lock_required);
 
     return (
         <>
@@ -35,6 +37,15 @@ export default function Admin({ prizes, winners, employees }: Props) {
                     <Link href="/" className="pill">
                         ← Màn hình trình chiếu
                     </Link>
+                    {lockRequired && (
+                        <button
+                            className="pill"
+                            onClick={() => router.delete('/draw-locks')}
+                            title="Khóa quyền quay số và quản trị"
+                        >
+                            🔓 Khóa lại
+                        </button>
+                    )}
                 </div>
             </nav>
 
@@ -110,16 +121,21 @@ function ImportPanel() {
 function OverviewPanel({ prizes, winners, employees }: Props) {
     const valid = winners.filter((w) => !w.absent);
     const drawn = new Set(winners.map((w) => w.employee_id));
+    const [pendingReset, setPendingReset] = useState<{ prize?: Prize; all?: boolean } | null>(null);
+    const [resetting, setResetting] = useState(false);
 
-    const resetPrize = (p: Prize) => {
-        if (!confirm(`Reset ${p.title}? Kết quả của giải này sẽ bị xoá để quay lại.`)) return;
-        router.post('/draw-resets', { prize_id: p.id }, { preserveScroll: true });
-    };
+    const resetPrize = (p: Prize) => setPendingReset({ prize: p });
+    const reset = () => setPendingReset({ all: true });
 
-    const reset = () => {
-        if (!confirm('Xoá TOÀN BỘ kết quả quay số? Không thể hoàn tác.')) return;
-        if (prompt('Gõ "XOA" để xác nhận') !== 'XOA') return;
-        router.post('/draw-resets', {}, { preserveScroll: true });
+    const confirmReset = () => {
+        if (!pendingReset || resetting) return;
+        setResetting(true);
+        const body = pendingReset.prize ? { prize_id: pendingReset.prize.id } : {};
+        router.post('/draw-resets', body, {
+            preserveScroll: true,
+            onSuccess: () => setPendingReset(null),
+            onFinish: () => setResetting(false),
+        });
     };
 
     return (
@@ -172,6 +188,20 @@ function OverviewPanel({ prizes, winners, employees }: Props) {
                     ↺ Xoá toàn bộ kết quả
                 </button>
             </div>
+            <ConfirmModal
+                open={Boolean(pendingReset)}
+                title={pendingReset?.prize ? `Reset ${pendingReset.prize.title}?` : 'Xoá toàn bộ kết quả quay số?'}
+                message={
+                    pendingReset?.prize
+                        ? 'Kết quả của giải này sẽ bị xoá để quay lại từ đầu.'
+                        : 'Toàn bộ kết quả quay số của tất cả các giải sẽ bị xoá và không thể hoàn tác.'
+                }
+                confirmLabel={pendingReset?.prize ? 'Reset giải' : 'Xoá toàn bộ'}
+                confirmWord={pendingReset?.all ? 'XOA' : undefined}
+                busy={resetting}
+                onConfirm={confirmReset}
+                onClose={() => !resetting && setPendingReset(null)}
+            />
         </section>
     );
 }

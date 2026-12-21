@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod draw_locks;
 pub mod draw_resets;
 pub mod draws;
 pub mod employee_imports;

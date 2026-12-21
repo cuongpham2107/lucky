@@ -123,3 +123,77 @@ async fn resetting_a_prize_clears_only_its_results_so_it_can_be_drawn_again(app:
         .await
         .assert_redirect();
 }
+
+fn locked_app() -> Application {
+    app::testing::configure().with_env("DRAW_PIN", "ASGL2026").create()
+}
+
+#[laravel::test(app = locked_app)]
+async fn a_locked_app_blocks_draws_and_redirects_admin_until_unlocked_with_the_pin(app: Application) {
+    Employee::factory().count(5).create().await.unwrap();
+    let db = prize("Giải Đặc Biệt").await;
+
+    app.get("/")
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .has("draw_lock_required")
+        .has("draw_unlocked");
+
+    app.get("/admin").await.assert_redirect_to("/?unlock=1&next=/admin");
+
+    app.post("/draws")
+        .json(json!({ "prize_id": db.id, "count": 1 }))
+        .await
+        .assert_status(403);
+
+    app.post("/draw-locks")
+        .json(json!({ "pin": "wrong-pin", "next": "/admin" }))
+        .await
+        .assert_status(422);
+
+    let unlocked = app
+        .post("/draw-locks")
+        .json(json!({ "pin": "ASGL2026", "next": "/admin" }))
+        .await;
+    unlocked.assert_redirect_to("/admin");
+
+    app.get("/admin").with_cookies_from(&unlocked).await.assert_ok();
+
+    app.post("/draws")
+        .with_cookies_from(&unlocked)
+        .json(json!({ "prize_id": db.id, "count": 1 }))
+        .await
+        .assert_redirect();
+    assert_eq!(Winner::query().count().await.unwrap(), 1);
+
+    let locked = app.delete("/draw-locks").with_cookies_from(&unlocked).await;
+    locked.assert_redirect_to("/");
+
+    app.post("/draws")
+        .with_cookies_from(&locked)
+        .json(json!({ "prize_id": db.id, "count": 1 }))
+        .await
+        .assert_status(403);
+
+    app.post("/draws")
+        .with_cookies_from(&unlocked)
+        .json(json!({ "prize_id": db.id, "count": 1 }))
+        .await
+        .assert_status(403);
+}
+
+#[laravel::test(app = locked_app)]
+async fn unlock_attempts_are_rate_limited_after_five_failures(app: Application) {
+    for _ in 0..5 {
+        app.post("/draw-locks")
+            .json(json!({ "pin": "bad" }))
+            .await
+            .assert_status(422);
+    }
+
+    app.post("/draw-locks")
+        .json(json!({ "pin": "ASGL2026" }))
+        .await
+        .assert_status(422);
+}
