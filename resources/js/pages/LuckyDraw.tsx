@@ -1,0 +1,692 @@
+import { Head, Link, router } from '@inertiajs/react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+import Backdrop from '../components/Backdrop';
+import Decor from '../components/Decor';
+import Brand from '../components/Brand';
+import Toast from '../components/Toast';
+import ProductArt from '../components/ProductArt';
+import SectionArrows from '../components/SectionArrows';
+import { money, tierTint } from '../lib/format';
+import { confetti } from '../lib/fx';
+import { ReelMachine } from '../lib/reels';
+import { NameWall } from '../lib/wall';
+import { sound } from '../lib/sound';
+import type { Employee, Prize, Winner } from '../types/models';
+
+interface Props {
+    prizes: Prize[];
+    winners: Winner[];
+    employees: Employee[];
+}
+
+const SECTIONS = ['top', 'prizes', 'draw', 'fame'];
+
+interface Reveal {
+    prize: Prize;
+    winners: Winner[];
+}
+
+export default function LuckyDraw({ prizes, winners, employees }: Props) {
+    const [frozen, setFrozen] = useState<Winner[] | null>(null);
+    const shown = frozen ?? winners;
+    const remaining = useCallback(
+        (p: Prize) => Math.max(0, p.quantity - shown.filter((w) => w.prize_id === p.id && !w.absent).length),
+        [shown],
+    );
+
+    const [currentId, setCurrentId] = useState<number | undefined>(
+        () => (prizes.find((p) => remaining(p) > 0) ?? prizes[0])?.id,
+    );
+    const current = prizes.find((p) => p.id === currentId);
+    const left = current ? remaining(current) : 0;
+
+    const [spinning, setSpinning] = useState(false);
+    const [reveal, setReveal] = useState<Reveal | null>(null);
+    const [error, setError] = useState('');
+    const [soundOn, setSoundOn] = useState(true);
+    const [musicOn, setMusicOn] = useState(true);
+
+    // The page opens as a presentation on its first section. Browsers only allow audio and fullscreen
+    // after a gesture, so the first click or key starts the music and goes fullscreen.
+    useEffect(() => {
+        history.scrollRestoration = 'manual';
+        // Inertia restores the last scroll position on reload; jump back to the top once it has.
+        scrollTo(0, 0);
+        const top = setTimeout(() => scrollTo({ top: 0, behavior: 'instant' }), 60);
+
+        const start = () => {
+            sound.unlock();
+            if (!document.fullscreenElement) void document.documentElement.requestFullscreen?.().catch(() => {});
+        };
+        window.addEventListener('pointerdown', start, { once: true });
+        window.addEventListener('keydown', start, { once: true });
+        return () => {
+            clearTimeout(top);
+            window.removeEventListener('pointerdown', start);
+            window.removeEventListener('keydown', start);
+        };
+    }, []);
+    const [scrolled, setScrolled] = useState(false);
+    const [presenting, setPresenting] = useState(true);
+
+    const reelsRef = useRef<HTMLDivElement>(null);
+    const confettiRef = useRef<HTMLCanvasElement>(null);
+    const machine = useRef<ReelMachine | null>(null);
+    const wallRef = useRef<HTMLDivElement>(null);
+    const spotRef = useRef<HTMLDivElement>(null);
+    const [stage, setStage] = useState<{ prize: Prize; count: number; pool: number } | null>(null);
+    const peopleRef = useRef(employees);
+    peopleRef.current = employees;
+
+    const byValue = useMemo(() => [...prizes].sort((a, b) => b.position - a.position), [prizes]);
+    const totalValue = prizes.reduce((sum, p) => sum + p.price * p.quantity, 0);
+    const totalQty = prizes.reduce((sum, p) => sum + p.quantity, 0);
+    const drawnIds = new Set(winners.map((w) => w.employee_id));
+    const eligible = employees.filter((e) => !drawnIds.has(e.id)).length;
+
+    useEffect(() => {
+        machine.current = new ReelMachine(reelsRef.current!, () => peopleRef.current);
+    }, []);
+
+    useEffect(() => {
+        if (!spinning) machine.current?.idle(1);
+    }, [currentId, spinning]);
+
+    const selectPrize = (id: number) => {
+        if (spinning) return;
+        setCurrentId(id);
+        setError('');
+    };
+
+    const [notice, setNotice] = useState<{ text: string; at: number } | null>(null);
+    const resetPrize = () => {
+        if (!current || spinning || busy.current) return;
+        if (!confirm(`Reset ${current.title}? Kết quả của giải này sẽ bị xoá để quay lại từ đầu.`)) return;
+        router.post(
+            '/draw-resets',
+            { prize_id: current.id },
+            {
+                preserveScroll: true,
+                preserveState: true,
+                onSuccess: (page) => {
+                    const toast = page.flash?.toast;
+                    setNotice({ text: typeof toast === 'string' ? toast : 'Đã reset giải', at: Date.now() });
+                },
+            },
+        );
+    };
+
+    // State updates land a render later; the ref closes the gap so two quick presses can't draw twice.
+    const busy = useRef(false);
+    const spin = (prize = current, fromReveal = false) => {
+        if (busy.current || spinning || (reveal && !fromReveal) || !prize || remaining(prize) === 0) return;
+        sound.unlock();
+
+        busy.current = true;
+        setSpinning(true);
+        setFrozen(winners);
+        setError('');
+
+        router.post(
+            '/draws',
+            { prize_id: prize.id, count: 1 },
+            {
+                preserveScroll: true,
+                preserveState: true,
+                onSuccess: (page) => void land(prize, (page.flash?.drawn ?? []) as Winner[]),
+                onError: (errors) => {
+                    setError(Object.values(errors)[0] ?? 'Không quay được');
+                    busy.current = false;
+                    setSpinning(false);
+                    setFrozen(null);
+                },
+            },
+        );
+    };
+
+    const land = async (prize: Prize, drawn: Winner[]) => {
+        const suspense = prize.position >= 5 ? 'max' : prize.position >= 4 ? 'high' : 'normal';
+        const pool = employees.filter((e) => !drawnIds.has(e.id));
+        setStage({ prize, count: drawn.length, pool: pool.length });
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+
+        const wall = new NameWall(wallRef.current!, spotRef.current!);
+        sound.duck(true);
+        sound.spinMusic(true);
+        sound.drum(true);
+        await wall.run(
+            pool,
+            drawn.map((w) => w.employee!),
+            suspense,
+        );
+        sound.drum(false);
+        sound.spinMusic(false);
+
+        setStage(null);
+        wall.clear();
+        busy.current = false;
+        setSpinning(false);
+        setFrozen(null);
+        setReveal({ prize, winners: drawn });
+        sound.fanfare();
+        sound.duck(false);
+        confetti(confettiRef.current!, prize.position >= 4 ? 9000 : 5000);
+    };
+
+    // The prize the next spin should draw: the current one until it runs out, then the next with places left.
+    const upNext = current && remaining(current) > 0 ? current : prizes.find((p) => remaining(p) > 0);
+
+    const closeReveal = () => {
+        if (!reveal) return;
+        setReveal(null);
+        if (upNext && upNext !== current) selectPrize(upNext.id);
+    };
+
+    /** The celebration stays on screen until the MC moves on, which closes it and draws straight away. */
+    const continueDraw = () => {
+        if (!reveal) return;
+        setReveal(null);
+        if (!upNext) return;
+        setCurrentId(upNext.id);
+        spin(upNext, true);
+    };
+
+    const togglePresent = () => {
+        if (!document.fullscreenElement) {
+            setPresenting(true);
+            void document.documentElement.requestFullscreen?.();
+        } else {
+            setPresenting(false);
+            void document.exitFullscreen?.();
+        }
+    };
+
+    // Keyboard remote for the MC: Space spins, or on the celebration draws the next one, arrows switch prize, F fullscreen...
+    const keys = useRef({ spin, closeReveal, continueDraw, selectPrize, togglePresent });
+    keys.current = { spin, closeReveal, continueDraw, selectPrize, togglePresent };
+    useEffect(() => {
+        const onKey = (e: KeyboardEvent) => {
+            if ((e.target as HTMLElement).tagName === 'INPUT' || e.repeat) return;
+            const k = keys.current;
+            if (e.code === 'Space' || e.code === 'Enter') {
+                e.preventDefault();
+                if (document.querySelector('.overlay.show')) k.continueDraw();
+                else k.spin();
+            } else if (e.code === 'Escape') k.closeReveal();
+            else if (e.code === 'KeyF') k.togglePresent();
+            else if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
+                e.preventDefault();
+                const i = prizes.findIndex((p) => p.id === currentId);
+                const next = prizes[(i + (e.code === 'ArrowDown' ? 1 : -1) + prizes.length) % prizes.length];
+                k.selectPrize(next.id);
+            }
+        };
+        addEventListener('keydown', onKey);
+        return () => removeEventListener('keydown', onKey);
+    }, [prizes, currentId]);
+
+    // Picks up roster uploads and results from the admin page...
+    useEffect(() => {
+        const timer = setInterval(() => {
+            if (!spinning && !reveal) router.reload({ only: ['prizes', 'winners', 'employees'] });
+        }, 5000);
+        return () => clearInterval(timer);
+    }, [spinning, reveal]);
+
+    useEffect(() => {
+        const onScroll = () => setScrolled(scrollY > 30);
+        const onFs = () => {
+            if (document.fullscreenElement) setPresenting(true);
+        };
+        addEventListener('scroll', onScroll, { passive: true });
+        document.addEventListener('fullscreenchange', onFs);
+        const io = new IntersectionObserver(
+            (entries) => entries.forEach((en) => en.isIntersecting && en.target.classList.add('in')),
+            { threshold: 0.12 },
+        );
+        document.querySelectorAll('.reveal').forEach((el) => io.observe(el));
+        return () => {
+            removeEventListener('scroll', onScroll);
+            document.removeEventListener('fullscreenchange', onFs);
+            io.disconnect();
+        };
+    }, []);
+
+    useEffect(() => {
+        document.body.classList.toggle('present', presenting);
+    }, [presenting]);
+
+    const top = byValue[0];
+    const currentWinners = current ? shown.filter((w) => w.prize_id === current.id) : [];
+
+    return (
+        <>
+            <Head title="ASGL Year End Party 2026 · Lucky Draw" />
+            <Backdrop />
+            <Decor />
+
+            <nav className={`nav ${scrolled ? 'scrolled' : ''}`}>
+                <a href="#top">
+                    <Brand subtitle="Year End Party 2026" />
+                </a>
+                <div className="nav-links">
+                    <a href="#prizes">Giải thưởng</a>
+                    <a href="#draw">Quay số</a>
+                    <a href="#fame">Vinh danh</a>
+                    <Link href="/admin">Quản trị</Link>
+                    <button
+                        className="icon-btn"
+                        title="Bật/tắt nhạc nền"
+                        aria-label={musicOn ? 'Tắt nhạc nền' : 'Bật nhạc nền'}
+                        aria-pressed={musicOn}
+                        onClick={() => {
+                            sound.unlock();
+                            setMusicOn(sound.toggleMusic());
+                        }}
+                    >
+                        <svg viewBox="0 0 24 24" aria-hidden="true" className={musicOn ? '' : 'off'}>
+                            <path d="M9 18V5l12-2v13" />
+                            <circle cx="6" cy="18" r="3" />
+                            <circle cx="18" cy="16" r="3" />
+                        </svg>
+                    </button>
+                    <button
+                        className="icon-btn"
+                        title="Bật/tắt âm thanh"
+                        aria-label={soundOn ? 'Tắt âm thanh' : 'Bật âm thanh'}
+                        onClick={() => {
+                            sound.unlock();
+                            setSoundOn(sound.toggle());
+                        }}
+                    >
+                        <svg viewBox="0 0 24 24" aria-hidden="true" className={soundOn ? '' : 'off'}>
+                            <path d="M11 5 6 9H2v6h4l5 4z" />
+                            {soundOn ? (
+                                <path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14" />
+                            ) : (
+                                <path d="m22 9-6 6M16 9l6 6" />
+                            )}
+                        </svg>
+                    </button>
+                    <button className="pill" onClick={togglePresent} title="Toàn màn hình (F)">
+                        Trình chiếu
+                    </button>
+                </div>
+            </nav>
+
+            <header className="hero" id="top">
+                <div className="reveal">
+                    <img
+                        className="hero-logo"
+                        src="/img/brand/asg-logo-white.png"
+                        alt="Công ty Cổ phần Logistics ASG"
+                        width={2481}
+                        height={565}
+                    />
+                    <h1>
+                        <span className="year">Year End Party</span>
+                        <Flaps text="2026" className="line2" />
+                    </h1>
+                    <p className="lead">
+                        Cảm ơn mỗi chuyến hàng, mỗi ca trực và mỗi nụ cười của <b>đại gia đình ASGL</b> trong suốt một
+                        năm qua. Đêm nay, may mắn sẽ gọi tên bạn!
+                    </p>
+                    <div className="cta-row">
+                        <a href="#draw" className="btn btn-gold">
+                            Bắt đầu quay số
+                        </a>
+                        <a href="#prizes" className="btn btn-ghost">
+                            Xem giải thưởng
+                        </a>
+                    </div>
+                    <dl className="hero-stats" translate="no">
+                        <div>
+                            <dt>đồng nghiệp tham gia</dt>
+                            <dd>{employees.length.toLocaleString('vi-VN')}</dd>
+                        </div>
+                        <div>
+                            <dt>phần quà</dt>
+                            <dd>{totalQty}</dd>
+                        </div>
+                        <div>
+                            <dt>tổng giá trị</dt>
+                            <dd>
+                                {(totalValue / 1_000_000).toLocaleString('vi-VN', { maximumFractionDigits: 1 })}
+                                <small> triệu</small>
+                            </dd>
+                        </div>
+                    </dl>
+                </div>
+                <div className="hero-visual reveal">
+                    {top && (
+                        <figure className="hero-feature">
+                            <div className="hero-glow" />
+                            <div className="hero-ring" />
+                            <div className="hero-podium" />
+                            <ProductArt prize={top} />
+                            <figcaption className="hero-ribbon">
+                                <QtyTag prize={top} />
+                                <span>
+                                    <small>{top.title}</small>
+                                    <b>{top.product.replace(/\s*\(.*\)/, '')}</b>
+                                </span>
+                            </figcaption>
+                        </figure>
+                    )}
+                    <ul className="hero-row">
+                        {byValue.slice(1, 5).map((p) => (
+                            <li key={p.id} className="hero-tile">
+                                <QtyTag prize={p} />
+                                <ProductArt prize={p} />
+                                <span className="tier-name">{p.title.replace(/^Giải\s*/, '')}</span>
+                            </li>
+                        ))}
+                    </ul>
+                </div>
+            </header>
+
+            <section className="block" id="prizes">
+                <SectionHead>Quà tặng tri ân cuối năm</SectionHead>
+                <p className="sec-sub">
+                    {totalQty} phần quà, tổng giá trị <b className="sub-total">{money(totalValue)}</b>
+                </p>
+                <div className="prize-grid">
+                    {byValue.map((p, i) => (
+                        <PrizeCard key={p.id} prize={p} featured={i === 0} />
+                    ))}
+                </div>
+            </section>
+
+            <section className="block" id="draw">
+                <SectionHead>Vòng quay may mắn</SectionHead>
+                <div className="stage">
+                    <aside className="panel">
+                        <h4>Chọn giải</h4>
+                        <div className="tier-list">
+                            {prizes.map((p) => (
+                                <button
+                                    key={p.id}
+                                    className={`tier-btn ${p.id === currentId ? 'active' : ''} ${remaining(p) === 0 ? 'done' : ''}`}
+                                    onClick={() => selectPrize(p.id)}
+                                >
+                                    <ProductArt prize={p} />
+                                    <div>
+                                        <b>{p.title}</b>
+                                        <small>{p.product}</small>
+                                    </div>
+                                    <span className="left">
+                                        {remaining(p)}/{p.quantity}
+                                    </span>
+                                </button>
+                            ))}
+                        </div>
+                        <div className="hint">
+                            <kbd>Space</kbd> quay số &nbsp; <kbd>↑</kbd>
+                            <kbd>↓</kbd> đổi giải
+                            <br />
+                            <kbd>F</kbd> toàn màn hình &nbsp; <kbd>Esc</kbd> đóng kết quả
+                        </div>
+                    </aside>
+
+                    <div className={`machine ${spinning ? 'spinning' : ''}`}>
+                        <Bulbs />
+                        {current && (
+                            <div className="m-head">
+                                <ProductArt prize={current} />
+                                <div className="m-title">
+                                    <div className="tier-name gold-text">{current.title}</div>
+                                    <div className="prod">{current.product}</div>
+                                    <div className="meta">
+                                        Trị giá <b>{money(current.price)}</b>, {current.quantity} giải
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+                        <div className="reels" ref={reelsRef} />
+                        <div className="controls">
+                            <button className="spin-btn" onClick={() => spin()} disabled={spinning || left === 0}>
+                                {left === 0 ? 'Đã quay xong' : spinning ? 'Đang quay…' : 'Quay số'}
+                            </button>
+                        </div>
+                        <div className={`status ${error || !employees.length ? 'err' : ''}`} aria-live="polite">
+                            {error ||
+                                (employees.length
+                                    ? `${eligible.toLocaleString('vi-VN')} người đủ điều kiện, còn ${left} giải`
+                                    : '⚠️ Chưa có danh sách nhân viên — vào trang Quản trị để upload Excel')}
+                        </div>
+                    </div>
+
+                    <aside className="panel winners-panel">
+                        <h4>
+                            {current?.title}: {currentWinners.filter((w) => !w.absent).length}/{current?.quantity}
+                        </h4>
+                        <div className="wlist">
+                            {currentWinners.length ? (
+                                currentWinners.map((w, i) => (
+                                    <div key={w.id} className={`witem ${w.absent ? 'void' : ''}`}>
+                                        <span className="no">{i + 1}</span>
+                                        <div>
+                                            <b>{w.employee?.code}</b>
+                                            <small>
+                                                {[w.employee?.name, w.employee?.department, w.absent && 'vắng mặt']
+                                                    .filter(Boolean)
+                                                    .join(' · ')}
+                                            </small>
+                                        </div>
+                                    </div>
+                                ))
+                            ) : (
+                                <div className="empty">
+                                    Chưa có người trúng giải.
+                                    <br />
+                                    Nhấn <b>Quay số</b> để bắt đầu!
+                                </div>
+                            )}
+                        </div>
+                        {currentWinners.length > 0 && !spinning && (
+                            <button
+                                className="reset-prize"
+                                onClick={resetPrize}
+                                title="Xoá kết quả giải này để quay lại"
+                            >
+                                ↺ Quay lại giải này
+                            </button>
+                        )}
+                    </aside>
+                </div>
+            </section>
+
+            <section className="block" id="fame">
+                <SectionHead>Bảng vinh danh</SectionHead>
+                <p className="sec-sub">Chúc mừng những chủ nhân may mắn của đêm Gala ASGL 2026.</p>
+                <div className="fame">
+                    {byValue.map((p) => {
+                        const won = shown.filter((w) => w.prize_id === p.id && !w.absent);
+                        return (
+                            <div className="fame-row" key={p.id}>
+                                <div className="head">
+                                    <ProductArt prize={p} />
+                                    <div>
+                                        <b className="gold-text">{p.title}</b>
+                                        <small>{p.product}</small>
+                                    </div>
+                                </div>
+                                <div className="chips">
+                                    {won.map((w) => (
+                                        <div className="chip" key={w.id}>
+                                            <b>{w.employee?.code}</b>
+                                            <small>{w.employee?.name || '\u00a0'}</small>
+                                        </div>
+                                    ))}
+                                    {Array.from({ length: Math.max(0, p.quantity - won.length) }, (_, i) => (
+                                        <div className="chip pending" key={`p${i}`}>
+                                            ?
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        );
+                    })}
+                </div>
+            </section>
+
+            <footer>
+                <img className="footer-logo" src="/img/brand/asg-logo.png" alt="ASG" />
+                <b>ASG Logistics</b>, Year End Party 2026. Chúc mừng năm mới 2027, an khang thịnh vượng!
+            </footer>
+
+            <div className={`spin-stage ${stage ? 'show' : ''}`}>
+                <div className="ss-beams" />
+                <Decor />
+                {stage && (
+                    <header className="ss-head">
+                        <ProductArt prize={stage.prize} />
+                        <div>
+                            <span className="ss-kicker">
+                                Đang quay {stage.count > 1 ? `${stage.count} người may mắn` : '1 người may mắn'}
+                            </span>
+                            <h2>{stage.prize.title}</h2>
+                            <p>{stage.prize.product}</p>
+                        </div>
+                        <div className="ss-count">
+                            <b>{stage.pool.toLocaleString('vi-VN')}</b>
+                            <small>người đang tham gia</small>
+                        </div>
+                    </header>
+                )}
+                <div className="ss-wall" ref={wallRef} translate="no" />
+                <div className="ss-spot" ref={spotRef} translate="no" aria-live="polite" />
+            </div>
+
+            <div className={`overlay ${reveal ? 'show' : ''}`}>
+                <div className="rays" />
+                {reveal && (
+                    <div className="ov-card">
+                        <div className="sub">
+                            {reveal.prize.title} · {reveal.prize.product}
+                        </div>
+                        <div className="congrats gold-text">Chúc mừng!</div>
+                        <ProductArt prize={reveal.prize} />
+                        <div className={`ov-winners ${reveal.winners.length > 2 ? 'many' : ''}`}>
+                            {reveal.winners.map((w, i) => (
+                                <div className="ov-w" key={w.id} style={{ animationDelay: `${0.3 + i * 0.12}s` }}>
+                                    <b className="gold-text">{w.employee?.code}</b>
+                                    <span>{w.employee?.name}</span>
+                                    <small>{w.employee?.department}</small>
+                                </div>
+                            ))}
+                        </div>
+                        <div className="ov-close">
+                            {upNext ? (
+                                <button className="spin-btn ov-next" onClick={continueDraw}>
+                                    Quay tiếp
+                                    <small>
+                                        {upNext.title}, còn {remaining(upNext)} giải
+                                    </small>
+                                </button>
+                            ) : (
+                                <button className="btn btn-gold" onClick={closeReveal}>
+                                    Đã quay hết giải, xem bảng vinh danh
+                                </button>
+                            )}
+                            <button className="ov-dismiss" onClick={closeReveal} title="Đóng mà không quay (Esc)">
+                                Đóng
+                            </button>
+                        </div>
+                    </div>
+                )}
+            </div>
+            <canvas id="confetti" ref={confettiRef} />
+            <SectionArrows ids={SECTIONS} hidden={spinning || !!reveal} />
+
+            <Toast message={notice?.text} stamp={notice?.at} />
+        </>
+    );
+}
+
+function SectionHead({ children }: { children: React.ReactNode }) {
+    return (
+        <div className="sec-head reveal">
+            <h2>{children}</h2>
+        </div>
+    );
+}
+
+function QtyTag({ prize }: { prize: Prize }) {
+    return (
+        <span className="qty-tag" translate="no" title={`${prize.quantity} giải`}>
+            ×{prize.quantity}
+        </span>
+    );
+}
+
+function Flaps({ text, className = '' }: { text: string; className?: string }) {
+    return (
+        <span className={`flaps ${className}`} aria-label={text}>
+            {text.split('').map((ch, i) => (
+                <span className="flap" key={i} aria-hidden="true" style={{ '--i': i } as React.CSSProperties}>
+                    {ch}
+                </span>
+            ))}
+        </span>
+    );
+}
+
+function PrizeCard({ prize, featured }: { prize: Prize; featured: boolean }) {
+    const [tint, color] = tierTint(prize.art);
+    const pic = (
+        <div className="pic">
+            <ProductArt prize={prize} />
+        </div>
+    );
+    const body = (
+        <div>
+            <span className="tier">{prize.title}</span>
+            <h3>{prize.product}</h3>
+            <div className="price">
+                <b className="gold-text">{money(prize.price)}</b>
+                <span>{prize.quantity} giải</span>
+            </div>
+        </div>
+    );
+
+    return (
+        <article
+            className={`pcard reveal ${featured ? 'featured' : ''}`}
+            style={{ '--tint': tint, '--tc': color } as React.CSSProperties}
+        >
+            <div className="qty">{prize.quantity}</div>
+            {featured ? (
+                <>
+                    {body}
+                    {pic}
+                </>
+            ) : (
+                <>
+                    {pic}
+                    {body}
+                </>
+            )}
+        </article>
+    );
+}
+
+function Bulbs() {
+    const bulbs: React.CSSProperties[] = [];
+    for (let i = 0; i < 18; i++) {
+        bulbs.push({ left: `${(i / 17) * 100}%`, top: 0 }, { left: `${(i / 17) * 100}%`, bottom: 0 });
+    }
+    for (let i = 1; i < 8; i++) {
+        bulbs.push({ top: `${(i / 8) * 100}%`, left: 0 }, { top: `${(i / 8) * 100}%`, right: 0 });
+    }
+
+    return (
+        <div className="bulbs">
+            {bulbs.map((style, i) => (
+                <i key={i} style={style} />
+            ))}
+        </div>
+    );
+}
