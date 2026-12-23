@@ -1,8 +1,8 @@
 use laravel::prelude::*;
 
 use crate::http::handlers::{
-    admin, draw_locks, draw_resets, draws, employee_imports, employee_templates, lucky_draw, prizes, winner_absences,
-    winner_exports,
+    admin, draw_locks, draw_resets, draws, employee_imports, employee_shuffles, employee_templates, lucky_draw, prizes,
+    winner_absences, winner_exports,
 };
 use crate::http::middleware::require_draw_unlock;
 
@@ -16,6 +16,7 @@ pub fn routes(route: &mut Router) {
         route.post("/draws", draws::store);
         route.post("/draw-resets", draw_resets::store);
         route.post("/employee-imports", employee_imports::store);
+        route.post("/employee-shuffles", employee_shuffles::store);
         route.get("/employee-template", employee_templates::show);
         route.put("/prizes/{prize}", prizes::update);
         route.post("/winners/{winner}/absence", winner_absences::store);

@@ -276,6 +276,17 @@ export const sound = {
     whoosh() {
         noise(0.5, { vol: 0.25, type: 'bandpass', freq: 1200, q: 0.6 });
     },
+    /** Crisp card-riffle sound when shuffling the employee roster before a draw. */
+    shuffle() {
+        if (!ctx || !enabled) return;
+        noise(0.35, { vol: 0.18, type: 'bandpass', freq: 1400, q: 0.8 });
+        for (let i = 0; i < 14; i++) {
+            const when = i * 0.075;
+            const freq = 900 + i * 55;
+            tone(freq, 0.032, { type: 'triangle', vol: 0.08, when, attack: 0.002 });
+            noise(0.016, { vol: 0.22, when, type: 'bandpass', freq: 2800 + i * 100, q: 1.6 });
+        }
+    },
     /** Plays the recorded spin track, if one was supplied, from the start of the draw to the reveal. */
     spinMusic(on: boolean) {
         if (!ctx || !spinTrack || !spinGain) return;

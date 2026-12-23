@@ -3,6 +3,7 @@ export interface Employee {
     code: string;
     name: string;
     department: string;
+    sort_order?: number;
 }
 
 export interface Prize {

@@ -9,6 +9,8 @@ pub struct Employee {
     pub name: String,
     #[default]
     pub department: String,
+    #[default]
+    pub sort_order: i64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

@@ -269,14 +269,38 @@ function WinnersPanel({ prizes, winners }: { prizes: Prize[]; winners: Winner[] 
 
 function EmployeesPanel({ employees }: { employees: Employee[] }) {
     const [query, setQuery] = useState('');
+    const [shuffling, setShuffling] = useState(false);
     const q = query.toLowerCase();
     const list = employees
         .filter((e) => !q || `${e.code} ${e.name} ${e.department}`.toLowerCase().includes(q))
         .slice(0, 500);
 
+    const shuffle = () => {
+        if (shuffling || !employees.length) return;
+        setShuffling(true);
+        router.post(
+            '/employee-shuffles',
+            {},
+            {
+                preserveScroll: true,
+                onFinish: () => setShuffling(false),
+            },
+        );
+    };
+
     return (
         <section className="panel">
-            <h2>Danh sách đã upload</h2>
+            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10 }}>
+                <h2 style={{ marginBottom: 0 }}>Danh sách đã upload</h2>
+                <button
+                    className="btn btn-gold sm"
+                    onClick={shuffle}
+                    disabled={shuffling || !employees.length}
+                    title="Xáo trộn ngẫu nhiên thứ tự danh sách nhân viên"
+                >
+                    {shuffling ? 'Đang xáo trộn…' : '🔀 Xáo trộn danh sách'}
+                </button>
+            </div>
             <input
                 className="input"
                 placeholder="Tìm mã / tên…"
@@ -288,14 +312,16 @@ function EmployeesPanel({ employees }: { employees: Employee[] }) {
                 <table>
                     <thead>
                         <tr>
+                            <th>#</th>
                             <th>Mã NV</th>
                             <th>Họ tên</th>
                             <th>Phòng ban</th>
                         </tr>
                     </thead>
                     <tbody>
-                        {list.map((e) => (
+                        {list.map((e, idx) => (
                             <tr key={e.id}>
+                                <td className="muted">{e.sort_order || idx + 1}</td>
                                 <td>
                                     <b>{e.code}</b>
                                 </td>

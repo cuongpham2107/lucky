@@ -9,7 +9,11 @@ pub async fn show() -> laravel::Result<Page> {
         .order_by(Winner::id.asc())
         .get()
         .await?;
-    let employees = Employee::query().order_by(Employee::id.asc()).get().await?;
+    let employees = Employee::query()
+        .order_by(Employee::sort_order.asc())
+        .order_by(Employee::id.asc())
+        .get()
+        .await?;
 
     Ok(inertia::render("LuckyDraw", props! { prizes, winners, employees }))
 }

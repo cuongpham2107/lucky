@@ -197,3 +197,89 @@ async fn unlock_attempts_are_rate_limited_after_five_failures(app: Application) 
         .await
         .assert_status(422);
 }
+
+#[laravel::test]
+async fn shuffling_assigns_a_complete_permutation_and_preserves_every_employee(app: Application) {
+    let created = Employee::factory().count(40).create().await.unwrap();
+    let mut expected_ids: Vec<i64> = created.iter().map(|e| e.id).collect();
+    expected_ids.sort();
+
+    app.post("/employee-shuffles")
+        .json(json!({}))
+        .await
+        .assert_redirect();
+
+    let shuffled = Employee::query()
+        .order_by(Employee::sort_order.asc())
+        .order_by(Employee::id.asc())
+        .get()
+        .await
+        .unwrap();
+
+    let orders: Vec<i64> = shuffled.iter().map(|e| e.sort_order).collect();
+    assert_eq!(orders, (1..=40_i64).collect::<Vec<_>>());
+
+    let shuffled_ids: Vec<i64> = shuffled.iter().map(|e| e.id).collect();
+    let mut sorted_ids = shuffled_ids.clone();
+    sorted_ids.sort();
+    assert_eq!(sorted_ids, expected_ids);
+    assert_ne!(shuffled_ids, expected_ids, "40-item Fisher-Yates shuffle should permute order");
+
+    let kk = prize("Giải Khuyến Khích").await;
+    app.post("/draws")
+        .json(json!({ "prize_id": kk.id, "count": 3 }))
+        .await
+        .assert_redirect();
+    assert_eq!(Winner::query().count().await.unwrap(), 3);
+}
+
+#[laravel::test(app = locked_app)]
+async fn a_locked_app_blocks_shuffles_until_unlocked_with_the_pin(app: Application) {
+    Employee::factory().count(10).create().await.unwrap();
+
+    app.post("/employee-shuffles")
+        .json(json!({}))
+        .await
+        .assert_status(403);
+
+    let unlocked = app
+        .post("/draw-locks")
+        .json(json!({ "pin": "ASGL2026", "next": "/" }))
+        .await;
+    unlocked.assert_redirect_to("/");
+
+    app.post("/employee-shuffles")
+        .with_cookies_from(&unlocked)
+        .json(json!({}))
+        .await
+        .assert_redirect();
+}
+
+#[laravel::test]
+async fn shuffling_and_drawing_produce_unbiased_uniform_distribution(_app: Application) {
+    let employees = Employee::factory().count(4).create().await.unwrap();
+    let special = prize("Giải Đặc Biệt").await;
+    let mut counts = std::collections::HashMap::<i64, usize>::new();
+    for e in &employees {
+        counts.insert(e.id, 0);
+    }
+
+    for _ in 0..400 {
+        app::actions::employees::shuffle().await.unwrap();
+        let outcome = app::actions::draws::draw(&special, 1).await.unwrap();
+        let winner_id = match outcome {
+            app::actions::draws::Outcome::Drawn(ws) => ws[0].employee_id,
+            _ => panic!("expected a drawn winner"),
+        };
+        *counts.get_mut(&winner_id).unwrap() += 1;
+        Winner::query().delete().await.unwrap();
+    }
+
+    // Expected = 100 per employee (sigma ~ 8.66). Allowing [55, 145] (>5 sigma) catches any bias without flaking.
+    for (id, count) in counts {
+        assert!(
+            (55..=145).contains(&count),
+            "employee {id} won {count}/400 times — outside unbiased range"
+        );
+    }
+}

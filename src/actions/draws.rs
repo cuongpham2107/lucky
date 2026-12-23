@@ -4,8 +4,8 @@ use tokio::sync::Mutex;
 
 use crate::models::{Employee, Prize, Winner};
 
-/// Serializes draws so two quick clicks can never hand out the same slot twice...
-static DRAWING: Mutex<()> = Mutex::const_new(());
+/// Serializes draws and roster shuffles so concurrent clicks never race or hand out the same slot twice...
+pub(crate) static DRAWING: Mutex<()> = Mutex::const_new(());
 
 pub enum Outcome {
     Drawn(Vec<Winner>),
@@ -24,6 +24,8 @@ pub async fn draw(prize: &Prize, count: usize) -> laravel::Result<Outcome> {
     let already_drawn = Winner::query().pluck(Winner::employee_id).await?;
     let mut pool = Employee::query()
         .filter(Employee::id.is_not_in(already_drawn))
+        .order_by(Employee::sort_order.asc())
+        .order_by(Employee::id.asc())
         .pluck(Employee::id)
         .await?;
     if pool.is_empty() {

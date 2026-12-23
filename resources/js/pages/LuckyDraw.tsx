@@ -12,7 +12,6 @@ import SectionArrows from '../components/SectionArrows';
 import { money, tierTint } from '../lib/format';
 import { confetti } from '../lib/fx';
 import { ReelMachine } from '../lib/reels';
-import { NameWall } from '../lib/wall';
 import { sound } from '../lib/sound';
 import type { Employee, Prize, SharedProps, Winner } from '../types/models';
 
@@ -60,6 +59,14 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
     const left = current ? remaining(current) : 0;
 
     const [spinning, setSpinning] = useState(false);
+    const [shuffling, setShuffling] = useState(false);
+    const [shuffleCount, setShuffleCount] = useState(0);
+    const [shufflePanel, setShufflePanel] = useState<{
+        mode: 'mixing' | 'done';
+        slots: Employee[];
+        total: number;
+        round: number;
+    } | null>(null);
     const [reveal, setReveal] = useState<Reveal | null>(null);
     const [error, setError] = useState('');
     const [soundOn, setSoundOn] = useState(true);
@@ -91,25 +98,35 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
     const reelsRef = useRef<HTMLDivElement>(null);
     const confettiRef = useRef<HTMLCanvasElement>(null);
     const machine = useRef<ReelMachine | null>(null);
-    const wallRef = useRef<HTMLDivElement>(null);
+    const stageRef = useRef<HTMLDivElement>(null);
     const spotRef = useRef<HTMLDivElement>(null);
     const [stage, setStage] = useState<{ prize: Prize; count: number; pool: number } | null>(null);
-    const peopleRef = useRef(employees);
-    peopleRef.current = employees;
+    const peopleRef = useRef<Employee[]>(employees);
+    const shuffleCloseTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+    const shuffleMixTimer = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
 
     const byValue = useMemo(() => [...prizes].sort((a, b) => b.position - a.position), [prizes]);
     const totalValue = prizes.reduce((sum, p) => sum + p.price * p.quantity, 0);
     const totalQty = prizes.reduce((sum, p) => sum + p.quantity, 0);
-    const drawnIds = new Set(winners.map((w) => w.employee_id));
-    const eligible = employees.filter((e) => !drawnIds.has(e.id)).length;
+    const drawnIds = useMemo(() => new Set(winners.map((w) => w.employee_id)), [winners]);
+    const eligibleEmployees = useMemo(() => employees.filter((e) => !drawnIds.has(e.id)), [employees, drawnIds]);
+    const eligible = eligibleEmployees.length;
+    peopleRef.current = eligibleEmployees.length ? eligibleEmployees : employees;
 
     useEffect(() => {
         machine.current = new ReelMachine(reelsRef.current!, () => peopleRef.current);
     }, []);
 
     useEffect(() => {
-        if (!spinning) machine.current?.idle(1);
-    }, [currentId, spinning]);
+        if (!spinning && !shuffling) machine.current?.idle(1);
+    }, [currentId, spinning, shuffling, eligibleEmployees]);
+
+    useEffect(() => {
+        return () => {
+            clearTimeout(shuffleCloseTimer.current);
+            clearInterval(shuffleMixTimer.current);
+        };
+    }, []);
 
     const selectPrize = (id: number) => {
         if (spinning) return;
@@ -166,12 +183,100 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
 
     // State updates land a render later; the ref closes the gap so two quick presses can't draw twice.
     const busy = useRef(false);
-    const spin = (prize = current, fromReveal = false) => {
-        if (busy.current || spinning || (reveal && !fromReveal) || !prize || remaining(prize) === 0) return;
+    const closeShufflePanel = useCallback(() => {
+        clearTimeout(shuffleCloseTimer.current);
+        setShufflePanel((prev) => (prev?.mode === 'done' ? null : prev));
+    }, []);
+
+    const shuffleRoster = () => {
+        if (busy.current || spinning || shuffling || reveal || !eligibleEmployees.length) return;
         if (locked) {
             openPin('/');
             return;
         }
+        sound.unlock();
+        sound.shuffle();
+
+        clearTimeout(shuffleCloseTimer.current);
+        clearInterval(shuffleMixTimer.current);
+        busy.current = true;
+        setShuffling(true);
+        setError('');
+
+        const scrambleAll = (source: Employee[]) => {
+            const copy = [...source];
+            for (let i = copy.length - 1; i > 0; i--) {
+                const j = (Math.random() * (i + 1)) | 0;
+                [copy[i], copy[j]] = [copy[j], copy[i]];
+            }
+            return copy;
+        };
+
+        const nextRound = shuffleCount + 1;
+        setShufflePanel({
+            mode: 'mixing',
+            slots: scrambleAll(eligibleEmployees),
+            total: eligibleEmployees.length,
+            round: nextRound,
+        });
+        machine.current?.shuffleBurst(1350);
+
+        shuffleMixTimer.current = setInterval(() => {
+            setShufflePanel((prev) => (prev ? { ...prev, slots: scrambleAll(eligibleEmployees) } : prev));
+        }, 110);
+
+        const startedAt = performance.now();
+
+        router.post(
+            '/employee-shuffles',
+            {},
+            {
+                preserveScroll: true,
+                preserveState: true,
+                onSuccess: (nextPage) => {
+                    const nextProps = nextPage.props as unknown as Props;
+                    const nextDrawn = new Set((nextProps.winners ?? winners).map((w) => w.employee_id));
+                    const nextEligible = (nextProps.employees ?? employees).filter((e) => !nextDrawn.has(e.id));
+                    const wait = Math.max(0, 1350 - (performance.now() - startedAt));
+
+                    setTimeout(() => {
+                        clearInterval(shuffleMixTimer.current);
+                        setShuffleCount(nextRound);
+                        setShufflePanel({
+                            mode: 'done',
+                            slots: nextEligible,
+                            total: nextEligible.length,
+                            round: nextRound,
+                        });
+                        sound.land();
+                        busy.current = false;
+                        setShuffling(false);
+
+                        shuffleCloseTimer.current = setTimeout(() => {
+                            setShufflePanel(null);
+                        }, 5000);
+                    }, wait);
+                },
+                onError: (errors) => {
+                    clearInterval(shuffleMixTimer.current);
+                    setError(Object.values(errors)[0] ?? 'Không xáo trộn được danh sách');
+                    setShufflePanel(null);
+                    busy.current = false;
+                    setShuffling(false);
+                },
+            },
+        );
+    };
+
+    const spin = (prize = current, fromReveal = false) => {
+        if (busy.current || spinning || shuffling || (reveal && !fromReveal) || !prize || remaining(prize) === 0)
+            return;
+        if (locked) {
+            openPin('/');
+            return;
+        }
+        clearTimeout(shuffleCloseTimer.current);
+        setShufflePanel(null);
         sound.unlock();
 
         busy.current = true;
@@ -203,12 +308,13 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
         await new Promise(requestAnimationFrame);
         await new Promise(requestAnimationFrame);
 
-        const wall = new NameWall(wallRef.current!, spotRef.current!);
+        const stageMachine = new ReelMachine(spotRef.current!, () => pool);
         sound.duck(true);
         sound.spinMusic(true);
         sound.drum(true);
-        await wall.run(
-            pool,
+        await stageMachine.spinStage(
+            stageRef.current!,
+            spotRef.current!,
             drawn.map((w) => w.employee!),
             suspense,
         );
@@ -216,7 +322,7 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
         sound.spinMusic(false);
 
         setStage(null);
-        wall.clear();
+        stageMachine.clear(stageRef.current, spotRef.current);
         busy.current = false;
         setSpinning(false);
         setFrozen(null);
@@ -254,9 +360,12 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
         }
     };
 
-    // Keyboard remote for the MC: Space spins, or on the celebration draws the next one, arrows switch prize, F fullscreen...
+    // Keyboard remote for the MC: Space spins, S shuffles, arrows switch prize, F fullscreen...
     const keys = useRef({
         spin,
+        shuffleRoster,
+        closeShufflePanel,
+        shuffleMode: shufflePanel?.mode ?? null,
         closeReveal,
         continueDraw,
         selectPrize,
@@ -268,6 +377,9 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
     });
     keys.current = {
         spin,
+        shuffleRoster,
+        closeShufflePanel,
+        shuffleMode: shufflePanel?.mode ?? null,
         closeReveal,
         continueDraw,
         selectPrize,
@@ -289,12 +401,18 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
                 return;
             }
             if ((e.target as HTMLElement).tagName === 'INPUT' || e.repeat) return;
-            if (e.code === 'Space' || e.code === 'Enter') {
+            if (e.code === 'KeyS') {
                 e.preventDefault();
+                k.shuffleRoster();
+            } else if (e.code === 'Space' || e.code === 'Enter') {
+                e.preventDefault();
+                if (k.shuffleMode === 'mixing') return;
                 if (document.querySelector('.overlay.show')) k.continueDraw();
                 else k.spin();
-            } else if (e.code === 'Escape') k.closeReveal();
-            else if (e.code === 'KeyF') k.togglePresent();
+            } else if (e.code === 'Escape') {
+                if (k.shuffleMode === 'done') k.closeShufflePanel();
+                else k.closeReveal();
+            } else if (e.code === 'KeyF') k.togglePresent();
             else if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
                 e.preventDefault();
                 const i = prizes.findIndex((p) => p.id === currentId);
@@ -309,10 +427,10 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
     // Picks up roster uploads and results from the admin page...
     useEffect(() => {
         const timer = setInterval(() => {
-            if (!spinning && !reveal) router.reload({ only: ['prizes', 'winners', 'employees'] });
+            if (!spinning && !shuffling && !reveal) router.reload({ only: ['prizes', 'winners', 'employees'] });
         }, 5000);
         return () => clearInterval(timer);
-    }, [spinning, reveal]);
+    }, [spinning, shuffling, reveal]);
 
     useEffect(() => {
         const onScroll = () => setScrolled(scrollY > 30);
@@ -344,6 +462,9 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
 
     const top = byValue[0];
     const currentWinners = current ? shown.filter((w) => w.prize_id === current.id) : [];
+    const currentWon = currentWinners.filter((w) => !w.absent).length;
+    const totalWon = shown.filter((w) => !w.absent).length;
+    const currentProgress = current && current.quantity > 0 ? Math.min(100, (currentWon / current.quantity) * 100) : 0;
 
     return (
         <>
@@ -506,89 +627,150 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
             <section className="block" id="draw">
                 <SectionHead>Vòng quay may mắn</SectionHead>
                 <div className="stage">
-                    <aside className="panel">
-                        <h4>Chọn giải</h4>
+                    <aside className="panel prizes-panel">
+                        <div className="panel-head">
+                            <h4>Chọn giải</h4>
+                            <span className="panel-badge">
+                                {totalWon}/{totalQty} đã trao
+                            </span>
+                        </div>
                         <div className="tier-list">
-                            {prizes.map((p) => (
-                                <button
-                                    key={p.id}
-                                    className={`tier-btn ${p.id === currentId ? 'active' : ''} ${remaining(p) === 0 ? 'done' : ''}`}
-                                    onClick={() => selectPrize(p.id)}
-                                >
-                                    <ProductArt prize={p} />
-                                    <div>
-                                        <b>{p.title}</b>
-                                        <small>{p.product}</small>
-                                    </div>
-                                    <span className="left">
-                                        {remaining(p)}/{p.quantity}
-                                    </span>
-                                </button>
-                            ))}
+                            {prizes.map((p) => {
+                                const rem = remaining(p);
+                                return (
+                                    <button
+                                        key={p.id}
+                                        className={`tier-btn ${p.id === currentId ? 'active' : ''} ${rem === 0 ? 'done' : ''}`}
+                                        onClick={() => selectPrize(p.id)}
+                                    >
+                                        <ProductArt prize={p} />
+                                        <div className="tier-copy">
+                                            <b>{p.title}</b>
+                                            <small>{p.product}</small>
+                                        </div>
+                                        <span className="left">{rem === 0 ? '✓ Xong' : `${rem}/${p.quantity}`}</span>
+                                    </button>
+                                );
+                            })}
                         </div>
                         <div className="hint">
-                            <kbd>Space</kbd> quay số &nbsp; <kbd>↑</kbd>
-                            <kbd>↓</kbd> đổi giải
-                            <br />
-                            <kbd>F</kbd> toàn màn hình &nbsp; <kbd>Esc</kbd> đóng kết quả
+                            <span>
+                                <kbd>Space</kbd> Quay số
+                            </span>
+                            <span>
+                                <kbd>S</kbd> Xáo trộn
+                            </span>
+                            <span>
+                                <kbd>↑</kbd>
+                                <kbd>↓</kbd> Đổi giải
+                            </span>
+                            <span>
+                                <kbd>F</kbd> Toàn màn
+                            </span>
                         </div>
                     </aside>
 
-                    <div className={`machine ${spinning ? 'spinning' : ''}`}>
+                    <div className={`machine ${spinning ? 'spinning' : ''} ${shuffling ? 'shuffling' : ''}`}>
                         <Bulbs />
                         {current && (
                             <div className="m-head">
-                                <ProductArt prize={current} />
+                                <div className="m-art">
+                                    <ProductArt prize={current} />
+                                </div>
                                 <div className="m-title">
                                     <div className="tier-name gold-text">{current.title}</div>
                                     <div className="prod">{current.product}</div>
                                     <div className="meta">
-                                        Trị giá <b>{money(current.price)}</b>, {current.quantity} giải
+                                        <span className="meta-pill">
+                                            Trị giá <b>{money(current.price)}</b>
+                                        </span>
+                                        <span className="meta-pill">
+                                            {left > 0 ? (
+                                                <>
+                                                    Còn <b>{left}</b>/{current.quantity} giải
+                                                </>
+                                            ) : (
+                                                <>
+                                                    Đã trao đủ <b>{current.quantity}</b> giải
+                                                </>
+                                            )}
+                                        </span>
                                     </div>
                                 </div>
                             </div>
                         )}
                         <div className="reels" ref={reelsRef} />
-                        <div className="controls">
-                            <button className="spin-btn" onClick={() => spin()} disabled={spinning || left === 0}>
-                                {left === 0
-                                    ? 'Đã quay xong'
-                                    : spinning
-                                      ? 'Đang quay…'
-                                      : locked
-                                        ? '🔒 Kích hoạt để quay'
-                                        : 'Quay số'}
-                            </button>
-                        </div>
-                        <div className={`status ${error || !employees.length ? 'err' : ''}`} aria-live="polite">
-                            {error ||
-                                (!employees.length
-                                    ? '⚠️ Chưa có danh sách nhân viên — vào trang Quản trị để upload Excel'
-                                    : locked
-                                      ? `🔒 Nhập mã kích hoạt để quay · ${eligible.toLocaleString('vi-VN')} người đủ điều kiện, còn ${left} giải`
-                                      : `${eligible.toLocaleString('vi-VN')} người đủ điều kiện, còn ${left} giải`)}
+                        <div className="m-foot">
+                            <div className="controls">
+                                <button
+                                    className="shuffle-btn"
+                                    onClick={shuffleRoster}
+                                    disabled={spinning || shuffling || !eligible}
+                                    title="Xáo trộn ngẫu nhiên thứ tự toàn bộ nhân viên trước khi quay (S)"
+                                >
+                                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                                        <path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5" />
+                                    </svg>
+                                    <span>{shuffling ? 'Đang xáo…' : 'Xáo trộn'}</span>
+                                </button>
+                                <button
+                                    className="spin-btn"
+                                    onClick={() => spin()}
+                                    disabled={spinning || shuffling || left === 0}
+                                >
+                                    {left === 0
+                                        ? 'Đã quay xong'
+                                        : spinning
+                                          ? 'Đang quay…'
+                                          : locked
+                                            ? '🔒 Kích hoạt để quay'
+                                            : 'Quay số'}
+                                </button>
+                                <span className="controls-spacer" aria-hidden="true" />
+                            </div>
+                            <div className={`status ${error || !employees.length ? 'err' : ''}`} aria-live="polite">
+                                {error ||
+                                    (!employees.length
+                                        ? '⚠️ Chưa có danh sách nhân viên — vào trang Quản trị để upload Excel'
+                                        : shuffling
+                                          ? `🔀 Đang xáo trộn ngẫu nhiên ${eligible.toLocaleString('vi-VN')} nhân viên…`
+                                          : locked
+                                            ? `🔒 Nhập mã kích hoạt để quay · ${eligible.toLocaleString('vi-VN')} người đủ điều kiện · còn ${left} giải`
+                                            : `${eligible.toLocaleString('vi-VN')} người đủ điều kiện · còn ${left} giải${
+                                                  shuffleCount > 0 ? ` · đã xáo trộn ${shuffleCount} lần` : ''
+                                              }`)}
+                            </div>
                         </div>
                     </div>
 
                     <aside className="panel winners-panel">
-                        <h4>
-                            {current?.title}: {currentWinners.filter((w) => !w.absent).length}/{current?.quantity}
-                        </h4>
+                        <div className="panel-head">
+                            <h4>{current?.title}</h4>
+                            <span className="panel-badge">
+                                {currentWon}/{current?.quantity ?? 0}
+                            </span>
+                        </div>
+                        <div className="panel-progress" aria-hidden="true">
+                            <span style={{ width: `${currentProgress}%` }} />
+                        </div>
                         <div className="wlist">
                             {currentWinners.length ? (
-                                currentWinners.map((w, i) => (
-                                    <div key={w.id} className={`witem ${w.absent ? 'void' : ''}`}>
-                                        <span className="no">{i + 1}</span>
-                                        <div>
-                                            <b>{w.employee?.code}</b>
-                                            <small>
-                                                {[w.employee?.name, w.employee?.department, w.absent && 'vắng mặt']
-                                                    .filter(Boolean)
-                                                    .join(' · ')}
-                                            </small>
+                                <>
+                                    {currentWinners.map((w, i) => (
+                                        <div key={w.id} className={`witem ${w.absent ? 'void' : ''}`}>
+                                            <span className="no">{i + 1}</span>
+                                            <div className="wcopy">
+                                                <b>{w.employee?.code}</b>
+                                                <small>
+                                                    {[w.employee?.name, w.employee?.department, w.absent && 'vắng mặt']
+                                                        .filter(Boolean)
+                                                        .join(' · ')}
+                                                </small>
+                                            </div>
                                         </div>
-                                    </div>
-                                ))
+                                    ))}
+                                    {left > 0 && <div className="wmore">Còn {left} giải chưa quay</div>}
+                                </>
                             ) : (
                                 <div className="empty">
                                     Chưa có người trúng giải.
@@ -649,27 +831,37 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
                 <b>ASG Logistics</b>, Year End Party 2026. Chúc mừng năm mới 2027, an khang thịnh vượng!
             </footer>
 
-            <div className={`spin-stage ${stage ? 'show' : ''}`}>
+            <div className={`spin-stage ${stage ? 'show' : ''}`} ref={stageRef}>
                 <div className="ss-beams" />
                 {stage && <Decor />}
                 {stage && (
-                    <header className="ss-head">
-                        <ProductArt prize={stage.prize} />
-                        <div>
-                            <span className="ss-kicker">
-                                Đang quay {stage.count > 1 ? `${stage.count} người may mắn` : '1 người may mắn'}
-                            </span>
-                            <h2>{stage.prize.title}</h2>
-                            <p>{stage.prize.product}</p>
-                        </div>
+                    <div className="ss-topbar">
+                        <span className="ss-kicker">
+                            Đang quay {stage.count > 1 ? `${stage.count} người may mắn` : '1 người may mắn'}
+                        </span>
                         <div className="ss-count">
                             <b>{stage.pool.toLocaleString('vi-VN')}</b>
                             <small>người đang tham gia</small>
                         </div>
-                    </header>
+                    </div>
                 )}
-                <div className="ss-wall" ref={wallRef} translate="no" />
-                <div className="ss-spot" ref={spotRef} translate="no" aria-live="polite" />
+                <div className="ss-main">
+                    {stage && (
+                        <header className="ss-hero">
+                            <div className="ss-art">
+                                <ProductArt prize={stage.prize} />
+                            </div>
+                            <div className="ss-info">
+                                <h2>{stage.prize.title}</h2>
+                                <p>{stage.prize.product}</p>
+                                <span className="ss-price">
+                                    Trị giá <b>{money(stage.prize.price)}</b>
+                                </span>
+                            </div>
+                        </header>
+                    )}
+                    <div className="ss-spot" ref={spotRef} translate="no" aria-live="polite" />
+                </div>
             </div>
 
             <div className={`overlay ${reveal ? 'show' : ''}`}>
@@ -715,7 +907,76 @@ export default function LuckyDraw({ prizes, winners, employees }: Props) {
                 )}
             </div>
             <canvas id="confetti" ref={confettiRef} />
-            <SectionArrows ids={SECTIONS} hidden={spinning || !!reveal} />
+            <SectionArrows ids={SECTIONS} hidden={spinning || !!reveal || !!shufflePanel} />
+
+            {shufflePanel && (
+                <div
+                    className={`shuffle-overlay ${shufflePanel.mode}`}
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="Xáo trộn danh sách nhân viên"
+                    onClick={(e) => {
+                        if (e.target === e.currentTarget) closeShufflePanel();
+                    }}
+                >
+                    <div className="shuffle-card">
+                        <span className="shuffle-kicker">
+                            {shufflePanel.mode === 'mixing'
+                                ? 'Đang xáo trộn danh sách…'
+                                : `✓ Đã xáo trộn · Lần #${shufflePanel.round}`}
+                        </span>
+                        <h3>
+                            {shufflePanel.mode === 'mixing'
+                                ? 'Đang đảo thứ tự toàn bộ danh sách'
+                                : 'Thứ tự danh sách mới đã sẵn sàng!'}
+                        </h3>
+                        <p className="shuffle-sub">
+                            Hiển thị toàn bộ {shufflePanel.total.toLocaleString('vi-VN')} nhân viên đủ điều kiện
+                        </p>
+                        <div
+                            className={`shuffle-grid ${shufflePanel.slots.length > 60 ? 'dense' : ''}`}
+                            translate="no"
+                            onWheel={() => clearTimeout(shuffleCloseTimer.current)}
+                            onPointerDown={() => clearTimeout(shuffleCloseTimer.current)}
+                        >
+                            {shufflePanel.slots.map((emp, idx) => (
+                                <div key={idx} className="shuffle-slot">
+                                    <span className="slot-no">#{idx + 1}</span>
+                                    <div className="slot-body">
+                                        <b>{emp.code}</b>
+                                        <small>{emp.name || emp.department || '\u00a0'}</small>
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                        <div className="shuffle-actions">
+                            <button
+                                className="shuffle-btn sm"
+                                onClick={shuffleRoster}
+                                disabled={shufflePanel.mode === 'mixing'}
+                            >
+                                🔀 Xáo trộn tiếp (S)
+                            </button>
+                            {left > 0 && (
+                                <button
+                                    className="btn btn-gold sm"
+                                    onClick={() => spin()}
+                                    disabled={shufflePanel.mode === 'mixing'}
+                                >
+                                    Quay số ngay (Space)
+                                </button>
+                            )}
+                            <button
+                                className="ov-dismiss"
+                                onClick={closeShufflePanel}
+                                disabled={shufflePanel.mode === 'mixing'}
+                            >
+                                Đóng (Esc)
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
 
             <PinModal open={pinOpen} next={pinNext} onClose={() => setPinOpen(false)} />
             <ConfirmModal
